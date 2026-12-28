@@ -20,6 +20,7 @@
 #include <vector>
 #include <mutex>
 
+#include "action_msgs/srv/cancel_goal.hpp"
 #include "nav2_util/lifecycle_node.hpp"
 #include "nav2_msgs/action/navigate_to_pose.hpp"
 #include "nav2_msgs/action/follow_waypoints.hpp"
@@ -104,6 +105,7 @@ protected:
    * @brief Action server callbacks
    */
   void followWaypoints();
+  bool cancelCurrentNavigation();
 
   /**
    * @brief Action client result callback
@@ -129,7 +131,28 @@ protected:
 
   // Our action server
   std::unique_ptr<ActionServer> action_server_;
-  ActionClient::SharedPtr nav_to_pose_client_;
+  using CancelGoal = action_msgs::srv::CancelGoal;
+
+  class PoseActionClient final : public ActionClient
+  {
+public:
+    using ActionClient::ActionClient;
+
+    const rclcpp_action::GoalUUID & last_goal_id() const {return last_goal_id_;}
+
+protected:
+    rclcpp_action::GoalUUID generate_goal_id() override
+    {
+      last_goal_id_ = ActionClient::generate_goal_id();
+      return last_goal_id_;
+    }
+
+private:
+    rclcpp_action::GoalUUID last_goal_id_{};
+  };
+
+  std::shared_ptr<PoseActionClient> nav_to_pose_client_;
+  rclcpp::Client<CancelGoal>::SharedPtr nav_to_pose_cancel_client_;
   rclcpp::CallbackGroup::SharedPtr callback_group_;
   rclcpp::executors::SingleThreadedExecutor callback_group_executor_;
   std::shared_future<rclcpp_action::ClientGoalHandle<ClientT>::SharedPtr> future_goal_handle_;

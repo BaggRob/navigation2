@@ -14,8 +14,11 @@
 
 #include "nav2_waypoint_follower/waypoint_follower.hpp"
 
+#include <chrono>
 #include <fstream>
+#include <future>
 #include <memory>
+#include <optional>
 #include <streambuf>
 #include <string>
 #include <utility>
@@ -64,12 +67,12 @@ WaypointFollower::on_configure(const rclcpp_lifecycle::State & /*state*/)
     false);
   callback_group_executor_.add_callback_group(callback_group_, get_node_base_interface());
 
-  nav_to_pose_client_ = rclcpp_action::create_client<ClientT>(
-    get_node_base_interface(),
-    get_node_graph_interface(),
-    get_node_logging_interface(),
-    get_node_waitables_interface(),
-    "navigate_to_pose", callback_group_);
+  nav_to_pose_client_ = std::make_shared<PoseActionClient>(
+    get_node_base_interface(), get_node_graph_interface(), get_node_logging_interface(),
+    "navigate_to_pose", rcl_action_client_get_default_options());
+  get_node_waitables_interface()->add_waitable(nav_to_pose_client_, callback_group_);
+  nav_to_pose_cancel_client_ = create_client<CancelGoal>(
+    "navigate_to_pose/_action/cancel_goal", rmw_qos_profile_services_default, callback_group_);
 
   action_server_ = std::make_unique<ActionServer>(
     get_node_base_interface(),
@@ -135,7 +138,11 @@ WaypointFollower::on_cleanup(const rclcpp_lifecycle::State & /*state*/)
   RCLCPP_INFO(get_logger(), "Cleaning up");
 
   action_server_.reset();
-  nav_to_pose_client_.reset();
+  nav_to_pose_cancel_client_.reset();
+  if (nav_to_pose_client_) {
+    get_node_waitables_interface()->remove_waitable(nav_to_pose_client_, callback_group_);
+    nav_to_pose_client_.reset();
+  }
 
   return nav2_util::CallbackReturn::SUCCESS;
 }
@@ -145,6 +152,66 @@ WaypointFollower::on_shutdown(const rclcpp_lifecycle::State & /*state*/)
 {
   RCLCPP_INFO(get_logger(), "Shutting down");
   return nav2_util::CallbackReturn::SUCCESS;
+}
+
+bool
+WaypointFollower::cancelCurrentNavigation()
+{
+  using namespace std::chrono_literals;
+  if (!future_goal_handle_.valid()) {
+    return true;
+  }
+
+  RCLCPP_INFO(get_logger(), "Stopping the current waypoint navigation goal");
+  const auto goal_id = nav_to_pose_client_->last_goal_id();
+  rclcpp::WallRate rate(loop_rate_);
+  auto next_cancel = std::chrono::steady_clock::now();
+  auto next_warning = next_cancel + 2s;
+  bool cancel_accepted = false;
+  bool stopped = false;
+  std::optional<rclcpp::Client<CancelGoal>::FutureAndRequestId> pending_cancel;
+  while (rclcpp::ok() && action_server_->is_server_active()) {
+    if (current_goal_status_ == ActionStatus::SUCCEEDED ||
+      current_goal_status_ == ActionStatus::FAILED)
+    {
+      stopped = true;
+      break;
+    }
+
+    if (pending_cancel && pending_cancel->wait_for(0s) == std::future_status::ready) {
+      const auto response = pending_cancel->get();
+      if (response->return_code == CancelGoal::Response::ERROR_GOAL_TERMINATED) {
+        stopped = true;
+        break;
+      }
+      cancel_accepted = !response->goals_canceling.empty();
+      pending_cancel.reset();
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (!cancel_accepted && now >= next_cancel) {
+      if (pending_cancel) {
+        nav_to_pose_cancel_client_->remove_pending_request(*pending_cancel);
+      }
+      // The server can already be navigating while the goal response is
+      // still pending. The UUID is available as soon as the request is sent.
+      auto request = std::make_shared<CancelGoal::Request>();
+      request->goal_info.goal_id.uuid = goal_id;
+      pending_cancel.emplace(nav_to_pose_cancel_client_->async_send_request(request));
+      next_cancel = now + 1s;
+    }
+
+    if (now >= next_warning) {
+      RCLCPP_WARN(get_logger(), "Waiting for the current waypoint navigation goal to stop");
+      next_warning = now + 5s;
+    }
+    callback_group_executor_.spin_some();
+    rate.sleep();
+  }
+  if (pending_cancel) {
+    nav_to_pose_cancel_client_->remove_pending_request(*pending_cancel);
+  }
+  return stopped;
 }
 
 void
@@ -172,15 +239,18 @@ WaypointFollower::followWaypoints()
   rclcpp::WallRate r(loop_rate_);
   uint32_t goal_index = 0;
   bool new_goal = true;
+  failed_ids_.clear();
+  future_goal_handle_ = {};
+  current_goal_status_ = ActionStatus::UNKNOWN;
 
-  while (rclcpp::ok()) {
-    // Check if asked to stop processing action
+  while (rclcpp::ok() && action_server_->is_server_active()) {
     if (action_server_->is_cancel_requested()) {
-      auto cancel_future = nav_to_pose_client_->async_cancel_all_goals();
-      callback_group_executor_.spin_until_future_complete(cancel_future);
-      // for result callback processing
-      callback_group_executor_.spin_some();
-      action_server_->terminate_all();
+      // The parent action stays active until its child is no longer navigating.
+      // Preserve newer pending goals so the action server can service them in order.
+      if (cancelCurrentNavigation()) {
+        result->missed_waypoints = failed_ids_;
+        action_server_->terminate_current(result);
+      }
       return;
     }
 
@@ -188,6 +258,11 @@ WaypointFollower::followWaypoints()
     if (action_server_->is_preempt_requested()) {
       RCLCPP_INFO(get_logger(), "Preempting the goal pose.");
       goal = action_server_->accept_pending_goal();
+      if (!goal || goal->poses.empty()) {
+        action_server_->terminate_current(result);
+        return;
+      }
+      failed_ids_.clear();
       goal_index = 0;
       new_goal = true;
     }
@@ -286,7 +361,7 @@ void
 WaypointFollower::resultCallback(
   const rclcpp_action::ClientGoalHandle<ClientT>::WrappedResult & result)
 {
-  if (result.goal_id != future_goal_handle_.get()->get_goal_id()) {
+  if (!future_goal_handle_.valid() || result.goal_id != nav_to_pose_client_->last_goal_id()) {
     RCLCPP_DEBUG(
       get_logger(),
       "Goal IDs do not match for the current goal handle and received result."
